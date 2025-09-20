@@ -188,10 +188,10 @@ class LVX2_PARSER(object):
         ret.next_offset    = struct.unpack( '<Q', buf[8:16]  )[0]
         ret.frame_index    = struct.unpack( '<Q', buf[16:24] )[0]
         ret.frame_size     = ret.next_offset - ret.current_offset
-        print( 'current offset : ', ret.current_offset )
-        print( 'next offset    : ', ret.next_offset    )
-        print( 'frame index    : ', ret.frame_index    )
-        print( 'frame size     : ', ret.frame_size     )        
+        # print( 'current offset : ', ret.current_offset )
+        # print( 'next offset    : ', ret.next_offset    )
+        # print( 'frame index    : ', ret.frame_index    )
+        # print( 'frame size     : ', ret.frame_size     )        
 
         return ret
 

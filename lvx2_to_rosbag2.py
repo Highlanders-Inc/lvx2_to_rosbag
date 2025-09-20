@@ -27,8 +27,8 @@ class LVX2_to_ROSBAG2(object):
         self._pc2_frame_id = pc2_frame_id
 
         # headers
-        self._pub_header = PublicHeader()
-        self._prv_header = PrivateHeader()
+        # self._pub_header = PublicHeader()
+        # self._prv_header = PrivateHeader()
         self._devices    = []
         self._frames     = []
         
@@ -107,7 +107,7 @@ def main(args=None):
     _pc2_topic    = _args.pc2_topic
     _pc2_frame_id = _args.pc2_frame_id
 
-    bag = LVX2_to_ROSBAG( in_file=_input_file, out_file=_output_file, pc2_topic=_pc2_topic, pc2_frame_id=_pc2_frame_id )
+    bag = LVX2_to_ROSBAG2( in_file=_input_file, out_file=_output_file, pc2_topic=_pc2_topic, pc2_frame_id=_pc2_frame_id )
     return
 
 
