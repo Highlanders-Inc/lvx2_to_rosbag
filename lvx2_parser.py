@@ -54,7 +54,7 @@ class PackageHeader:
     timestamp_type : int   = 0
     timestamp      : float = 0.0
     udp_count      : int   = 0
-    data_type      : int   = 0
+    data_type      : int   = 0  # 1/2/3: PointCloud, 4: IMU
     length         : int   = 0
     frame_count    : int   = 0
     points_count   : int   = 0
@@ -70,19 +70,30 @@ class Point:
 
 
 @dataclass
+class ImuData:
+    angular_velocity_x : float = 0.0  # [rad/s]
+    angular_velocity_y : float = 0.0
+    angular_velocity_z : float = 0.0
+    linear_acceleration_x : float = 0.0  # [m/s²]
+    linear_acceleration_y : float = 0.0
+    linear_acceleration_z : float = 0.0
+    timestamp           : float = 0.0  # [s]
+
+
+@dataclass
 class Package:
     header : PackageHeader = PackageHeader()
-    points : list          = field(default_factory=list)
+    points : list          = field(default_factory=list)  # PointCloud用
+    imu    : ImuData       = None  # IMU用
 
 
 @dataclass
 class Frame:
-    header    : FrameHeader = FrameHeader()
-    timestamp : int         = 0
-    packages  : list        = field(default_factory=list)
-
+    header        : FrameHeader = FrameHeader()
+    timestamp     : float       = 0.0  # 変更: floatに
+    packages      : list        = field(default_factory=list)  # PointCloud packages
+    imu_packages  : list        = field(default_factory=list)  # IMU packages
     
-
 
 # pop n items from list object (FIFO)
 def pop_n( size:int, data:list ):
@@ -217,16 +228,21 @@ class LVX2_PARSER(object):
             data_length = 14            
         elif( ret.data_type == 2 ):
             data_length = 8        
+        elif( ret.data_type == 5 ):  # IMU data for Mid-360
+            data_length = 28  # 7 floats: 3(angular_vel) + 3(linear_acc) + 1(timestamp)
         else:
-            print( 'invalid data type' )
+            print( 'invalid data type:', ret.data_type )
             return None
 
         # check data size
         if( ret.length % data_length != 0 ):
-            print( 'invalid point data size' )
+            print( 'invalid point/imu data size:', ret.length, '%', data_length )
             return None
         
-        ret.points_count   = ret.length / data_length
+        if ret.data_type in [1, 2]:
+            ret.points_count = ret.length / data_length
+        else:
+            ret.points_count = 1  # IMUは1パッケージあたり1データ
         
         """
         print( 'protocol version  :', ret.version )
@@ -244,11 +260,42 @@ class LVX2_PARSER(object):
         return ret
 
 
+    # parse IMU data (Mid-360 specification)
+    def parse_imu_data( self, buf : bytes ):
+        if( len(buf) != 28 ):
+            print('invalid IMU data length:', len(buf))
+            return None
+        
+        imu = ImuData()
+        offset = 0
+        
+        # Angular velocity (x, y, z) [rad/s]
+        imu.angular_velocity_x = struct.unpack( '<f', buf[offset:offset+4] )[0]
+        offset += 4
+        imu.angular_velocity_y = struct.unpack( '<f', buf[offset:offset+4] )[0]
+        offset += 4
+        imu.angular_velocity_z = struct.unpack( '<f', buf[offset:offset+4] )[0]
+        offset += 4
+        
+        # Linear acceleration (x, y, z) [m/s²]
+        imu.linear_acceleration_x = struct.unpack( '<f', buf[offset:offset+4] )[0]
+        offset += 4
+        imu.linear_acceleration_y = struct.unpack( '<f', buf[offset:offset+4] )[0]
+        offset += 4
+        imu.linear_acceleration_z = struct.unpack( '<f', buf[offset:offset+4] )[0]
+        offset += 4
+        
+        # Timestamp [s] (nanoseconds to seconds)
+        imu.timestamp = struct.unpack( '<f', buf[offset:offset+4] )[0] / 1.0e9
+        
+        return imu
+
+
     # points
     def parse_points( self, buf : bytes, data_type : int ):
         if(   data_type == 1 ):
             data_length = 14            
-        elif( data_type == 2 ):
+        elif( data_type == 5 ):
             data_length = 8        
         else:
             print( 'invalid data type' )
@@ -264,7 +311,7 @@ class LVX2_PARSER(object):
                 p.z            = struct.unpack( '<l', _pbuf[8:12]  )[0] / 1.0e3
                 p.reflectivity = struct.unpack( '<b', _pbuf[12:13] )[0]
                 p.tag          = struct.unpack( '<b', _pbuf[13:14] )[0]
-            elif( data_type == 2 ):
+            elif( data_type == 5 ):
                 p.x            = struct.unpack( '<h', _pbuf[0:2] )[0] / 1.0e2
                 p.y            = struct.unpack( '<h', _pbuf[2:4] )[0] / 1.0e2
                 p.z            = struct.unpack( '<h', _pbuf[4:6] )[0] / 1.0e2
@@ -275,24 +322,52 @@ class LVX2_PARSER(object):
         return ret
 
 
-    # frame packages
+    # frame packages (PointCloud + IMU)
     def parse_frame_packages( self, buf : bytes ):
-        ret = []
+        pointcloud_packages = []
+        imu_packages = []
 
         while( len(buf) > 0 ):
             # read package header
             (_data, buf) = pop_n(27, buf)
-            pkg          = Package()
-            pkg.header   = self.parse_package_header(_data)
+            if len(_data) < 27:
+                break
+                
+            pkg = Package()
+            pkg.header = self.parse_package_header(_data)
 
-            # parse points
-            (_data, buf) = pop_n(pkg.header.length, buf)
-            pkg.points   = self.parse_points(_data, pkg.header.data_type)
+            if pkg.header is None:
+                continue
 
-            # add package
-            ret.append(pkg)
+            # parse data based on type
+            if pkg.header.data_type in [1, 2]:
+                # PointCloud data
+                if len(buf) >= pkg.header.length:
+                    (_data, buf) = pop_n(pkg.header.length, buf)
+                    pkg.points = self.parse_points(_data, pkg.header.data_type)
+                    pointcloud_packages.append(pkg)
+                else:
+                    print('Insufficient data for pointcloud package')
+                    
+            elif pkg.header.data_type == 5:
+                # IMU data
+                if len(buf) >= pkg.header.length:
+                    (_data, buf) = pop_n(pkg.header.length, buf)
+                    pkg.imu = self.parse_imu_data(_data)
+                    if pkg.imu is not None:
+                        imu_packages.append(pkg)
+                else:
+                    print('Insufficient data for IMU package')
+                    
+            else:
+                # Unknown data type, skip
+                if len(buf) >= pkg.header.length:
+                    (_data, buf) = pop_n(pkg.header.length, buf)
+                else:
+                    buf = b''
 
-        return ret
+        print(f'Parsed {len(pointcloud_packages)} pointcloud packages, {len(imu_packages)} IMU packages')
+        return pointcloud_packages, imu_packages
 
 
     # constructor
@@ -317,6 +392,7 @@ class LVX2_PARSER(object):
         _data = _lvx2.read(24)
         self._pub_header = self.parse_public_header(_data)
         if( self._pub_header == None ):
+            _lvx2.close()
             return
 
         # read private heaer
@@ -324,6 +400,7 @@ class LVX2_PARSER(object):
         _data = _lvx2.read(5)
         self._prv_header = self.parse_private_header(_data)        
         if( self._prv_header == None ):
+            _lvx2.close()
             return
 
         # read device information
@@ -335,13 +412,15 @@ class LVX2_PARSER(object):
             _dev  = self.parse_device_information(_data)
             
             if( _dev == None ):
+                _lvx2.close()
                 return
 
             # add device
             self._devices.append(_dev)
 
         
-        print('==================== Point Cloud Data ====================')        
+        print('==================== Point Cloud & IMU Data ====================')        
+        frame_count = 0
         while(True):
             # read frame data
             _data = _lvx2.read(24)
@@ -352,32 +431,50 @@ class LVX2_PARSER(object):
             # parse frame header
             _frm = Frame()
             _frm.header = self.parse_frame_header(_data)
+            if _frm.header is None:
+                continue
 
             # parse packages
-            _data          = _lvx2.read( _frm.header.frame_size - 24 )
-            _frm.packages  = self.parse_frame_packages(_data)
+            _data = _lvx2.read( _frm.header.frame_size - 24 )
+            (_pointcloud_packages, _imu_packages) = self.parse_frame_packages(_data)
+            _frm.packages = _pointcloud_packages
+            _frm.imu_packages = _imu_packages
             
-            # add timestamp
-            _ts = 0.0
-            for _pkg in _frm.packages:
-                _ts = _ts + _pkg.header.timestamp
-            _frm.timestamp = _ts / len(_frm.packages)
+            # calculate frame timestamp (average of pointcloud packages)
+            if _pointcloud_packages:
+                _ts = 0.0
+                for _pkg in _pointcloud_packages:
+                    _ts += _pkg.header.timestamp
+                _frm.timestamp = _ts / len(_pointcloud_packages)
+            else:
+                # Fallback to first IMU timestamp if no pointcloud
+                if _imu_packages:
+                    _frm.timestamp = _imu_packages[0].header.timestamp
+                else:
+                    _frm.timestamp = 0.0
 
             # add frame
             self._frames.append(_frm)
+            frame_count += 1
+            
+            if frame_count % 100 == 0:
+                print(f'Processed {frame_count} frames...')
 
-        print('==================== Parser Result ====================')
+        print(f'==================== Parser Complete ====================')
+        print(f'Total frames: {len(self._frames)}')
+        print(f'Average pointcloud packages per frame: {sum(len(f.packages) for f in self._frames)/len(self._frames) if self._frames else 0:.1f}')
+        print(f'Average IMU packages per frame: {sum(len(f.imu_packages) for f in self._frames)/len(self._frames) if self._frames else 0:.1f}')
+
+        _lvx2.close()
 
     # destructor
     def __del__(self):
         pass
 
 
-        
-
 # main function
 def main(args=None):
-    _parser = argparse.ArgumentParser(description="convert lvx2 to bag(for ROS1) script")
+    _parser = argparse.ArgumentParser(description="LVX2 file parser")
     _parser.add_argument('--in_file', type=str, help='input lvx2 file', required=True)
     _args = _parser.parse_args(args)
 
